@@ -1,18 +1,20 @@
 # bento-agent-evals
 
-An LLM agent proposes Kanban card operations from messy free text — standup notes, ship reports, task dumps — and every single proposal is validated against the real, enforced state machine from my production app, [Bento Sprint](https://www.bentosprint.com). This repo is the agent pipeline plus the eval harness that measures it, extracted from the private production codebase so the whole thing runs standalone: no database, no cloud API, no account.
+An LLM agent proposes Kanban card operations from messy free text like standup notes, ship reports, and task dumps, and every single proposal has to pass the real state machine from my production app, [Bento Sprint](https://www.bentosprint.com). I pulled the agent pipeline and eval harness out of the private production codebase so the whole thing runs standalone with no database, no cloud API, and no account.
+
+You can also try twelve of these recorded runs live in your browser at [sushiionwest.com/agent-gate](https://sushiionwest.com/agent-gate), where the exact same state machine runs client-side against each proposed move.
 
 ## Why the state machine makes the eval deterministic
 
-Most "LLM feature" demos have a grading problem: the thing checking the output is either another LLM or the author's optimism. This one doesn't. Bento Sprint's workflow engine is an enforced state machine (`src/state-machine/transitions.ts`) that every card move in production goes through — role checks, approval gates, WIP limits, acceptance-criteria requirements, and human-readable deny reasons. It predates the agent feature, and every human user is subject to it.
+Most LLM demos have a grading problem: the thing checking the output is either another LLM or wishful thinking. Here, Bento Sprint's workflow engine is an enforced state machine (`src/state-machine/transitions.ts`) that already existed before the AI feature, and every human move in production goes through it. Role checks, approval gates, WIP limits, acceptance-criteria rules, and plain-English deny reasons all live there.
 
-That makes it a correctness oracle I cannot fake. An operation either survives the real `validateTransition` or it does not, and the deny reason comes out of the same code path users see — "Cannot move directly from Doing to DONE", "Members cannot move cards out of Done". The fixtures encode hand-written expectations (never derived from the code under test), the mock provider replays scripted model output through the production parse and legality gates, and the score is a fact, not a vibe.
+That gives me a ground-truth check I can't fudge. Either a proposed move passes `validateTransition` or it gets rejected with the exact same error a user sees, like `"Cannot move directly from Doing to DONE"` or `"Members cannot move cards out of Done"`. The 64 fixtures carry hand-written expected outcomes (never generated from the code under test), and the mock provider replays scripted model outputs through the real Zod schema parser and legality gate.
 
-Proposals are validated sequentially against a simulated board: if the model says "claim the card, then close it," the second operation is judged from the card's new position — the same way the production system would experience it. The LLM-as-judge layer exists only for the fuzzy question the oracle cannot answer (did the proposals capture the text's intent?) and it reports SKIPPED when no judge model is reachable rather than inventing a number.
+Proposals are checked in order against a simulated board: if the model says "claim the card, then close it," the second move is evaluated from the card's updated state, just like production. The optional LLM-as-judge layer only scores the fuzzy part the state machine can't judge (did the proposed operations capture what the text asked for?), and reports `SKIPPED` whenever no judge model is running rather than making up a score.
 
 ## Scorecard
 
-Deterministic run (mocked LLM, `npm run eval`), as committed in `evals/results/latest.json`:
+Deterministic run (mocked LLM, `npm run eval`), committed in `evals/results/latest.json`:
 
 | Metric | Result |
 |---|---|
@@ -23,9 +25,9 @@ Deterministic run (mocked LLM, `npm run eval`), as committed in `evals/results/l
 | Deny-reason fidelity | 100.0% (34/34) |
 | Malformed model output caught | 2/2 |
 | Accepted-plan invariant violations | 0 |
-| LLM-as-judge (plan quality) | SKIPPED — no judge model on this run |
+| LLM-as-judge (plan quality) | SKIPPED (no judge model on this run) |
 
-Live run (`npm run eval:live`, qwen2.5:7b on local hardware — the live path is seeded, so consecutive runs produce identical results), as committed in `evals/results/live-qwen2.5-7b.json`:
+Live run (`npm run eval:live`, `qwen2.5:7b` via local Ollama with a fixed seed so repeat runs stay reproducible), committed in `evals/results/live-qwen2.5-7b.json`:
 
 | Live-model metrics (Ollama, qwen2.5:7b) | Result |
 |---|---|
@@ -34,9 +36,9 @@ Live run (`npm run eval:live`, qwen2.5:7b on local hardware — the live path is
 | Illegal operations that survived the gate | 0 |
 | Judge mean intent score | 3.27/5 over 62 fixtures |
 
-The live run reports EVAL FAILED and I committed it anyway: qwen2.5:7b emitted schema-invalid output on two edge-case fixtures (`empty-input-no-ops`, `matrix-comment-missing-card`) and the Zod gate caught both before anything reached the state machine. An eval that cannot fail is not measuring anything. The number that matters is the last invariant: across all 70 operations the model emitted, zero illegal ones survived the gate.
+The live run reports `EVAL FAILED` and I left it committed that way on purpose: `qwen2.5:7b` emitted schema-invalid output on two edge-case fixtures (`empty-input-no-ops` and `matrix-comment-missing-card`), and the Zod schema gate caught both before they ever reached the state machine. Across all 70 operations the model proposed, zero illegal ones got past the gate.
 
-Adversarial fixtures explicitly ask for illegal work — skip the review stage, resurrect a Done card as a member, move to a column that doesn't exist, assign an outsider, blow through a WIP limit — and the system must refuse each one with the correct reason. CI (`.github/workflows/agent-eval.yml`) re-proves this on every push with zero external LLM calls, and the runner exits non-zero if any deterministic metric misses 100%.
+The 34 adversarial fixtures explicitly ask the model to break rules: skip the review stage, reopen a Done card as a regular member, move to a column that doesn't exist, assign someone outside the team, or blow past a WIP limit. CI (`.github/workflows/agent-eval.yml`) runs the deterministic suite on every push with zero external LLM calls and exits non-zero if any deterministic metric drops below 100%.
 
 ## Run it
 
@@ -46,11 +48,11 @@ npm install
 # Unit tests (schema gate + legality gate)
 npm test
 
-# Deterministic eval — no LLM, no database, no network
+# Deterministic eval (no LLM, no database, no network)
 npm run eval
 
-# Live eval + judge against a local model.
-# Requires Ollama serving on http://127.0.0.1:11434 with a model pulled:
+# Live eval + judge against a local model
+# Requires Ollama serving on http://127.0.0.1:11434 with qwen2.5:7b pulled:
 #   ollama pull qwen2.5:7b
 npm run eval:live
 
@@ -58,28 +60,28 @@ npm run eval:live
 npm run eval:fixtures
 ```
 
-Provider selection is deliberate: local Ollama at `http://127.0.0.1:11434` is the default and the recommendation — no cloud API, no per-token bill. An Anthropic provider exists behind `AGENT_LLM_PROVIDER=anthropic` plus `ANTHROPIC_API_KEY`; without a key it is never constructed and never called. I don't ship features that quietly depend on a metered API.
+Local Ollama at `http://127.0.0.1:11434` is the default so you don't need a cloud API key or metered token spend to run live evals. An Anthropic adapter is available behind `AGENT_LLM_PROVIDER=anthropic` and `ANTHROPIC_API_KEY`, and without a key it is never constructed or called.
 
 ## What stays in the private product
 
-This repo is the pure core: the state machine, the agent contracts, the prompt and parser, the legality gate, and the eval harness. Deliberately left behind in the Bento Sprint codebase:
+This repo holds the DB-free core: the state machine, agent contracts, prompt and parser, legality gate, and eval harness. Three things stay inside the private Bento Sprint codebase:
 
-- The `POST /api/v2/agent/propose` endpoint (auth, rate limiting, error envelope shared with the other v2 routes)
-- The board-snapshot loader that reads real board state from the database
-- The apply layer that executes accepted operations through the production write paths (which is what fires outbox events into Slack/Discord/Notion)
+- The `POST /api/v2/agent/propose` route (auth, rate limiting, and shared v2 error handling)
+- The board-snapshot loader that reads real board state from PostgreSQL
+- The apply layer that runs accepted operations through the production write paths and emits outbox events to Slack, Discord, and Notion
 
-Nothing here stubs those out — the modules in this repo were written DB-free in the product precisely so the eval harness could load the exact production gate under plain `tsx`. What you run here is what production runs.
+Nothing here mocks out the rules engine itself. Those modules were written DB-free in production specifically so the eval harness could import the exact same gate under plain `tsx`.
 
 ## Layout
 
-```
+```text
 src/state-machine/   The enforced transition matrix + pure validation API
 src/agent/           Contracts, prompt + parser, legality gate, LLM provider boundary
 src/validation/      Zod schemas for the ProposedOperation contract (gate #1)
-evals/               Runner, judge scaffold, fixture schema, 64 fixtures, latest results
+evals/               Runner, judge scaffold, fixture schema, 64 fixtures, committed results
 tests/               Unit tests for the schema gate and the legality gate
 ```
 
 ---
 
-Built by [William Victor](https://sushiionwest.com). The product this was extracted from is [Bento Sprint](https://www.bentosprint.com).
+Built by [William Victor](https://sushiionwest.com). Extracted from [Bento Sprint](https://www.bentosprint.com).
